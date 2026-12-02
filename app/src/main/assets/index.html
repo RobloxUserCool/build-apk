@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>APK BUILDER</title>
+<style>
+:root{--bg:#000;--fg:#fff;--dim:#7a7a7a;--line:#333}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg)}
+body{font-family:ui-monospace,Menlo,Consolas,monospace;min-height:100vh;padding:20px;padding-top:calc(20px + env(safe-area-inset-top,0px));padding-bottom:calc(20px + env(safe-area-inset-bottom,0px));position:relative;overflow-x:hidden}
+body::after{content:"";position:fixed;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(255,255,255,.03) 0 1px,transparent 1px 3px);animation:scan 6s linear infinite}
+h1{font-size:24px;letter-spacing:6px;margin:0 0 4px;animation:flick 3s infinite}
+.sub{color:var(--dim);font-size:12px;margin-bottom:22px;letter-spacing:1px}
+label{display:block;font-size:11px;color:var(--dim);margin:16px 0 6px;letter-spacing:2px}
+input[type=text],input[type=password]{width:100%;background:#000;color:#fff;border:1px solid var(--line);padding:12px;font:inherit;outline:none;transition:border-color .25s,box-shadow .25s}
+input[type=text]:focus,input[type=password]:focus{border-color:#fff;box-shadow:0 0 12px rgba(255,255,255,.25)}
+.drop{border:1px dashed var(--line);padding:16px;text-align:center;position:relative;transition:all .25s;color:var(--dim);font-size:12px}
+.drop:hover{border-color:#fff;color:#fff;background:#0a0a0a}
+.drop input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%}
+.drop .picked{color:#fff;font-weight:bold}
+.preview{width:72px;height:72px;margin:12px auto 0;border:1px solid #fff;object-fit:cover;display:none;animation:pop .4s}
+button#go{width:100%;margin-top:26px;padding:16px;background:#fff;color:#000;border:0;font:inherit;font-weight:bold;letter-spacing:3px;cursor:pointer;transition:transform .1s,opacity .2s}
+button#go:active{transform:scale(.97)}
+button#go:disabled{opacity:.25;cursor:default}
+.bar{height:2px;background:var(--line);margin-top:20px;overflow:hidden;position:relative}
+.bar i{position:absolute;left:0;top:0;height:100%;width:0;background:#fff;transition:width .6s ease}
+.bar.busy i::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,#000 50%,transparent);animation:slide 1.2s linear infinite}
+.status{margin-top:14px;font-size:13px;letter-spacing:1px;min-height:18px}
+.spin{display:inline-block;margin-right:8px;animation:spin 1s steps(4) infinite}
+.log{margin-top:14px;font-size:12px;color:var(--dim);min-height:90px;max-height:220px;overflow:auto;white-space:pre-wrap;border-top:1px solid var(--line);padding-top:10px}
+.log div{animation:fade .4s both}
+.log .ok{color:#fff;font-weight:bold}
+.log .err{color:#fff;text-decoration:underline}
+@keyframes flick{0%,100%{opacity:1}50%{opacity:.55}}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+@keyframes pop{from{transform:scale(.5);opacity:0}to{transform:scale(1);opacity:1}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+@keyframes scan{from{background-position:0 0}to{background-position:0 60px}}
+</style>
+</head>
+<body>
+<h1>APK BUILDER</h1>
+<div class="sub">HTML → GITHUB → APK В ЗАГРУЗКИ</div>
+
+<label>РЕПОЗИТОРИЙ (user/repo)</label>
+<input type="text" id="repo" placeholder="username/my-apk-builder" autocomplete="off">
+
+<label>GITHUB TOKEN (только для этого репо)</label>
+<input type="password" id="token" placeholder="github_pat_..." autocomplete="off">
+
+<label>НАЗВАНИЕ ПРИЛОЖЕНИЯ</label>
+<input type="text" id="name" placeholder="Моя игра" maxlength="40">
+
+<label>АВАТАРКА (необязательно, станет иконкой)</label>
+<div class="drop">
+  <span id="avatarLabel">нажми, чтобы выбрать картинку</span>
+  <input type="file" id="avatar" accept="image/*">
+</div>
+<img id="preview" class="preview" alt="">
+
+<label>HTML-ФАЙЛ (любой)</label>
+<div class="drop">
+  <span id="htmlLabel">нажми, чтобы выбрать .html</span>
+  <input type="file" id="html" accept=".html,.htm,text/html">
+</div>
+
+<button id="tpl" style="background:#000;color:#fff;border:1px solid #fff;margin-top:12px">ЗАЛИТЬ ШАБЛОН В РЕПО</button>
+<button id="go">СОБРАТЬ APK</button>
+<div class="bar" id="bar"><i id="barFill"></i></div>
+<div class="status" id="status"></div>
+<div class="log" id="log"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+function log(text, cls = '') {
+  const d = document.createElement('div');
+  if (cls) d.className = cls;
+  d.textContent = text;
+  $('log').appendChild(d);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+function status(text, busy = true) {
+  $('status').innerHTML = (busy ? '<span class="spin">◐</span>' : '') + text;
+}
+function progress(p) { $('barFill').style.width = p + '%'; }
+
+function cfg() {
+  return { repo: $('repo').value.trim(), token: $('token').value.trim() };
+}
+
+function saveCfg() {
+  const c = cfg();
+  localStorage.setItem('apkb', JSON.stringify({ repo: c.repo, token: c.token }));
+}
+function loadCfg() {
+  try {
+    const c = JSON.parse(localStorage.getItem('apkb') || '{}');
+    if (c.repo) $('repo').value = c.repo;
+    if (c.token) $('token').value = c.token;
+  } catch (e) {}
+}
+
+async function api(path, opt = {}) {
+  const r = await fetch('https://api.github.com' + path, {
+    ...opt,
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: 'Bearer ' + cfg().token,
+      'X-GitHub-Api-Version': '2022-11-28',
+      ...(opt.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(opt.headers || {})
+    }
+  });
+  if (r.status === 204) return null;
+  const text = await r.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!r.ok) {
+    const err = new Error((data && data.message) || ('HTTP ' + r.status));
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+
+function fileToB64(file) {
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(fr.result.split(',')[1]);
+    fr.onerror = () => rej(new Error('не смог прочитать файл'));
+    fr.readAsDataURL(file);
+  });
+}
+const textToB64 = s => btoa(unescape(encodeURIComponent(s)));
+
+function squarePng(img) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 512;
+  const ctx = c.getContext('2d');
+  const s = Math.min(img.width, img.height);
+  ctx.drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, 512, 512);
+  return c.toDataURL('image/png').split(',')[1];
+}
+
+function avatarPng(file) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => res(squarePng(img));
+    img.onerror = () => rej(new Error('картинка не открылась'));
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+// если аватарки нет, делаем чёрно-белую иконку с первой буквой названия
+function letterPng(name) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 512;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, 512, 512);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 24;
+  ctx.strokeRect(24, 24, 464, 464);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 280px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText((name.trim()[0] || 'A').toUpperCase(), 256, 280);
+  return c.toDataURL('image/png').split(',')[1];
+}
+
+async function putFile(path, b64, msg) {
+  const repo = cfg().repo;
+  let sha = null;
+  try {
+    const cur = await api(`/repos/${repo}/contents/${path}`);
+    sha = cur.sha;
+  } catch (e) {
+    if (e.status !== 404) throw e;
+  }
+  await api(`/repos/${repo}/contents/${path}`, {
+    method: 'PUT',
+    body: JSON.stringify({ message: msg, content: b64, ...(sha ? { sha } : {}) })
+  });
+}
+
+async function waitForRelease(repo, tag, startedAt) {
+  const t0 = Date.now();
+  let p = 40;
+  while (Date.now() - t0 < 15 * 60 * 1000) {
+    await sleep(8000);
+    p = Math.min(p + 2, 95);
+    progress(p);
+
+    try {
+      const runs = await api(`/repos/${repo}/actions/workflows/build.yml/runs?event=workflow_dispatch&per_page=5`);
+      const run = (runs.workflow_runs || []).find(r => new Date(r.created_at).getTime() >= startedAt - 10000);
+      if (run) {
+        status(`сборка на GitHub: ${run.status === 'completed' ? run.conclusion : run.status}`);
+        if (run.status === 'completed' && run.conclusion !== 'success') {
+          throw new Error('сборка упала, смотри вкладку Actions в репозитории');
+        }
+      }
+    } catch (e) {
+      if (e.message.startsWith('сборка упала')) throw e;
+    }
+
+    try {
+      const rel = await api(`/repos/${repo}/releases/tags/${tag}`);
+      const asset = (rel.assets || []).find(a => a.name.endsWith('.apk'));
+      if (asset) return asset;
+    } catch (e) {
+      if (e.status !== 404) throw e;
+    }
+  }
+  throw new Error('таймаут: сборка заняла больше 15 минут');
+}
+
+async function downloadApk(asset, name) {
+  const r = await fetch(asset.url, {
+    headers: { Accept: 'application/octet-stream', Authorization: 'Bearer ' + cfg().token }
+  });
+  if (!r.ok) throw new Error('не удалось скачать APK: HTTP ' + r.status);
+  const blob = new Blob([await r.blob()], { type: 'application/vnd.android.package-archive' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = (name.replace(/[^\w\- ]/g, '') || 'app') + '.apk';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+async function build() {
+  const c = cfg();
+  const name = $('name').value.trim();
+  const htmlFile = $('html').files[0];
+  const avatarFile = $('avatar').files[0];
+
+  $('log').innerHTML = '';
+  if (!c.repo || !c.token) return log('Укажи репозиторий и токен', 'err');
+  if (!name) return log('Введи название приложения', 'err');
+  if (!htmlFile) return log('Выбери HTML-файл', 'err');
+
+  saveCfg();
+  $('go').disabled = true;
+  $('bar').classList.add('busy');
+  progress(5);
+
+  try {
+    const idSuffix = Math.floor(Math.random() * 9000) + 1000;
+    const appId = 'com.app' + (name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 24) || 'x') + idSuffix;
+
+    status('кладу HTML в проект');
+    log('> HTML → assets/index.html');
+    await putFile('app/src/main/assets/index.html', await fileToB64(htmlFile), 'update html');
+    progress(15);
+
+    status('пишу название и ID');
+    log('> название и applicationId');
+    await putFile('app/src/main/res/values/strings.xml',
+      textToB64(`<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="app_name">${esc(name)}</string>\n</resources>\n`),
+      'update name');
+    await putFile('config.properties', textToB64(`APP_ID=${appId}\n`), 'update id');
+    progress(25);
+
+    status('ставлю иконку');
+    log('> иконка');
+    const icon = avatarFile ? await avatarPng(avatarFile) : letterPng(name);
+    await putFile('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png', icon, 'update icon');
+    progress(35);
+
+    const tag = 'build-' + Date.now();
+    const repoInfo = await api(`/repos/${c.repo}`);
+    const startedAt = Date.now();
+
+    status('запускаю сборку');
+    log('> workflow build.yml, tag ' + tag);
+    await api(`/repos/${c.repo}/actions/workflows/build.yml/dispatches`, {
+      method: 'POST',
+      body: JSON.stringify({ ref: repoInfo.default_branch, inputs: { tag } })
+    });
+    progress(40);
+
+    status('жду GitHub Actions (3–6 минут)');
+    const asset = await waitForRelease(c.repo, tag, startedAt);
+    log('> APK готов: ' + asset.name);
+    progress(98);
+
+    status('скачиваю APK');
+    await downloadApk(asset, name);
+    progress(100);
+    status('готово');
+    log('ГОТОВО. APK в Загрузках', 'ok');
+  } catch (e) {
+    status('');
+    log('Ошибка: ' + e.message, 'err');
+    progress(0);
+  } finally {
+    $('go').disabled = false;
+    $('bar').classList.remove('busy');
+  }
+}
+
+$('avatar').addEventListener('change', e => {
+  const f = e.target.files[0];
+  $('avatarLabel').innerHTML = f ? `<span class="picked">${esc(f.name)}</span>` : 'нажми, чтобы выбрать картинку';
+  const pv = $('preview');
+  if (f) { pv.src = URL.createObjectURL(f); pv.style.display = 'block'; }
+  else pv.style.display = 'none';
+});
+$('html').addEventListener('change', e => {
+  const f = e.target.files[0];
+  $('htmlLabel').innerHTML = f ? `<span class="picked">${esc(f.name)}</span>` : 'нажми, чтобы выбрать .html';
+});
+const TEMPLATE = {
+'.github/workflows/build.yml': `name: build-apk
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: release tag
+        required: true
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build APK
+        run: gradle :app:assembleDebug --no-daemon
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk "app-\${{ inputs.tag }}.apk"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: \${{ inputs.tag }}
+          name: \${{ inputs.tag }}
+          files: app-\${{ inputs.tag }}.apk
+`,
+'settings.gradle': `pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "PocketApp"
+include ':app'
+`,
+'build.gradle': `plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}
+`,
+'app/build.gradle': `plugins { id 'com.android.application' }
+
+def cfg = new Properties()
+rootProject.file('config.properties').withInputStream { cfg.load(it) }
+
+android {
+    namespace 'com.builder.app'
+    compileSdk 34
+    defaultConfig {
+        applicationId cfg.getProperty('APP_ID')
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+`,
+'app/src/main/AndroidManifest.xml': `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:configChanges="orientation|screenSize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+`,
+'app/src/main/java/com/builder/app/MainActivity.java': `package com.builder.app;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+public class MainActivity extends Activity {
+    private WebView web;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        web = new WebView(this);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setAllowFileAccess(true);
+        web.setWebViewClient(new WebViewClient());
+        web.loadUrl("file:///android_asset/index.html");
+        setContentView(web);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (web.canGoBack()) web.goBack();
+        else super.onBackPressed();
+    }
+}
+`
+};
+
+async function pushTemplate() {
+  const c = cfg();
+  if (!c.repo || !c.token) return log('Укажи репозиторий и токен', 'err');
+  saveCfg();
+  $('tpl').disabled = true;
+  $('bar').classList.add('busy');
+  try {
+    const paths = Object.keys(TEMPLATE);
+    for (let i = 0; i < paths.length; i++) {
+      status(`заливаю файлы: ${i + 1}/${paths.length}`);
+      await putFile(paths[i], textToB64(TEMPLATE[paths[i]]), 'add template');
+      log('> ' + paths[i]);
+      progress(Math.round((i + 1) / paths.length * 30));
+    }
+    status('');
+    log('Шаблон залит. Теперь заполни название и HTML, потом СОБРАТЬ APK', 'ok');
+  } catch (e) {
+    status('');
+    log('Ошибка: ' + e.message, 'err');
+  } finally {
+    $('tpl').disabled = false;
+    $('bar').classList.remove('busy');
+  }
+}
+
+$('tpl').addEventListener('click', pushTemplate);
+$('go').addEventListener('click', build);
+loadCfg();
+</script>
+</body>
+</html>
